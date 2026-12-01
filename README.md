@@ -72,6 +72,8 @@ Testing HubSpot workflows, custom code actions, lead routing rules, or revenue a
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### Mermaid Architecture Flow
 
 ```mermaid
