@@ -1,0 +1,28 @@
+# Environment & Secret Files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*credentials*.json
+*secret*.json
+
+# n8n Local Data & Exports
+.n8n/
+exports/
+tmp/
+*.sqlite
+*.db
+
+# Test & Audit Outputs
+test-output/
+sample-runs/
+*.log
+
+# OS & Editor Artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

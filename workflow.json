@@ -1,0 +1,1052 @@
+{
+  "name": "HubSpot Cross-Portal Sandbox Data Seeder & PII Anonymizer",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## HubSpot Cross-Portal Sandbox Data Seeder & PII Anonymizer\n\n**Purpose:** Extracts a stratified subset of Companies, Contacts, Deals, and v4 Associations from a Source (Production) HubSpot portal, deterministically masks/hashes all PII (`@example.test`, synthetic names, masked domains, jittered financials), and upserts/associates them into a Target (Developer/Enterprise Sandbox) portal.\n\n**Safety Controls:**\n1. `SANDBOX_PORTAL_GUARD`: Verifies target portal metadata (`portalType` / allowed portal ID) before any write.\n2. `DRY_RUN` mode enabled by default (`true`).\n3. Production portal credentials are used strictly on read-only `/crm/v3/objects/*/search` and `/crm/v4/associations/*/batch/read` endpoints.\n4. Deterministic HMAC-SHA256 pseudonymization preserves relational integrity across runs without storing raw PII.",
+        "height": 290,
+        "width": 520,
+        "color": 4
+      },
+      "id": "note-overview",
+      "name": "Sticky Note - Architecture & Safety",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        180,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Stage 1 & 2: Trigger, Config & Portal Guard\n- Supports Manual Trigger & Webhook Trigger (`POST /webhook/hubspot-sandbox-seeder`).\n- Normalizes sampling caps, PII salt, synthetic email domain (`@example.test`), and deal stage map.\n- Calls Target Portal `/account-info/v3/details` to confirm `SANDBOX` / `DEVELOPER` account type or explicit allowlisted target portal ID before mutating anything.",
+        "height": 210,
+        "width": 460,
+        "color": 6
+      },
+      "id": "note-stage-1",
+      "name": "Sticky Note - Guardrails",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        740,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Stage 3 & 4: Stratified Extraction & Deterministic Masking\n- Fetches recent/representative Companies from Source Portal.\n- Resolves associated Contacts & Deals via CRM v4 Batch Associations API.\n- Fetches Contact & Deal properties in bounded batches (`<= 100` IDs/call).\n- Hashes identifiers via HMAC-SHA256 (`SANDBOX_HASH_SALT`) to emit consistent `@example.test` emails, `zzz_SBX_` prefixed company names, masked phone numbers (`+1-555-01xx`), and optional numeric amount jitter.",
+        "height": 230,
+        "width": 520,
+        "color": 5
+      },
+      "id": "note-stage-2",
+      "name": "Sticky Note - Anonymization",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1240,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Stage 5 & 6: Dry-Run Gate, Sandbox Upsert, v4 Associations & Audit Report\n- When `DRY_RUN = true`, skips all Sandbox mutations and emits a full sanitization & mapping preview.\n- When `DRY_RUN = false`, executes batch upserts (`idProperty`) for Companies, Contacts, and Deals, maps Source IDs -> Target Sandbox IDs, writes v4 Batch Associations, and posts a summary report to Slack (optional).",
+        "height": 230,
+        "width": 520,
+        "color": 3
+      },
+      "id": "note-stage-3",
+      "name": "Sticky Note - Seeding & Reporting",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1800,
+        120
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "node-manual-trigger",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        200,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hubspot-sandbox-seeder",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "node-webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        200,
+        660
+      ],
+      "webhookId": "hubspot-sandbox-seeder-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "const rawInput = $input.first()?.json?.body || $input.first()?.json || {};\nconst env = typeof $env !== 'undefined' ? $env : {};\n\nfunction parseBool(val, fallback) {\n  if (val === undefined || val === null || val === '') return fallback;\n  if (typeof val === 'boolean') return val;\n  const s = String(val).trim().toLowerCase();\n  if (['true', '1', 'yes', 'y'].includes(s)) return true;\n  if (['false', '0', 'no', 'n'].includes(s)) return false;\n  return fallback;\n}\n\nfunction parsePositiveInt(val, fallback, maxAllowed) {\n  const n = Number.parseInt(val, 10);\n  if (!Number.isFinite(n) || n <= 0) return fallback;\n  return Math.min(n, maxAllowed);\n}\n\nlet stageMap = {\n  appointmentscheduled: 'appointmentscheduled',\n  qualifiedtobuy: 'qualifiedtobuy',\n  presentationscheduled: 'presentationscheduled',\n  decisionmakerboughtin: 'decisionmakerboughtin',\n  contractsent: 'contractsent',\n  closedwon: 'closedwon',\n  closedlost: 'closedlost'\n};\n\nconst rawStageMap = rawInput.deal_stage_map || env.DEAL_STAGE_MAP_JSON;\nif (rawStageMap) {\n  try {\n    const parsed = typeof rawStageMap === 'string' ? JSON.parse(rawStageMap) : rawStageMap;\n    if (parsed && typeof parsed === 'object') {\n      stageMap = { ...stageMap, ...parsed };\n    }\n  } catch (err) {\n    throw new Error(`Invalid DEAL_STAGE_MAP_JSON: ${err.message}`);\n  }\n}\n\nconst dryRun = parseBool(rawInput.dry_run, parseBool(env.DRY_RUN, true));\nconst companyLimit = parsePositiveInt(rawInput.company_limit ?? env.SEED_COMPANY_LIMIT, 25, 100);\nconst maxContactsPerCompany = parsePositiveInt(rawInput.max_contacts_per_company ?? env.MAX_CONTACTS_PER_COMPANY, 3, 10);\nconst maxDealsPerCompany = parsePositiveInt(rawInput.max_deals_per_company ?? env.MAX_DEALS_PER_COMPANY, 2, 10);\nconst hashSalt = String(rawInput.hash_salt || env.SANDBOX_HASH_SALT || 'CHANGE_ME_DEFAULT_SANDBOX_SALT');\nconst syntheticEmailDomain = String(rawInput.synthetic_email_domain || env.SYNTHETIC_EMAIL_DOMAIN || 'example.test').replace(/^@+/, '');\nconst recordPrefix = String(rawInput.record_prefix || env.SANDBOX_RECORD_PREFIX || 'zzz_SBX_');\nconst allowedTargetPortalId = String(rawInput.target_portal_id || env.TARGET_SANDBOX_PORTAL_ID || '').trim();\nconst requireSandboxAccountType = parseBool(rawInput.require_sandbox_account_type, parseBool(env.REQUIRE_SANDBOX_ACCOUNT_TYPE, true));\nconst jitterFinancials = parseBool(rawInput.jitter_financials, parseBool(env.JITTER_FINANCIAL_AMOUNTS, true));\nconst slackNotify = parseBool(rawInput.slack_notify, parseBool(env.SLACK_NOTIFY_ENABLED, false));\nconst slackChannel = String(rawInput.slack_channel || env.SLACK_CHANNEL_NAME || 'YOUR_SLACK_CHANNEL_NAME');\nconst runId = `sbx-seed-${Date.now()}`;\n\nif (!dryRun && hashSalt === 'CHANGE_ME_DEFAULT_SANDBOX_SALT') {\n  throw new Error('Safety Block: SANDBOX_HASH_SALT must be customized before running with DRY_RUN=false.');\n}\n\nreturn [{\n  json: {\n    runId,\n    dryRun,\n    companyLimit,\n    maxContactsPerCompany,\n    maxDealsPerCompany,\n    hashSalt,\n    syntheticEmailDomain,\n    recordPrefix,\n    allowedTargetPortalId,\n    requireSandboxAccountType,\n    jitterFinancials,\n    slackNotify,\n    slackChannel,\n    stageMap,\n    startedAt: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node-normalize-config",
+      "name": "Normalize Run Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.hubapi.com/account-info/v3/details",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "node-verify-target-portal",
+      "name": "Verify Target Sandbox Portal",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        700,
+        560
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_TARGET_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_TARGET_SANDBOX_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $('Normalize Run Config').first().json;\nconst targetPortal = $input.first().json;\n\nconst portalId = String(targetPortal.portalId || '');\nconst accountType = String(targetPortal.accountType || '').toUpperCase();\nconst sandboxTypes = ['SANDBOX', 'DEVELOPER', 'APP_DEVELOPER'];\n\nif (!portalId) {\n  throw new Error('Target Portal Guard Failed: Could not resolve target portalId from /account-info/v3/details.');\n}\n\nif (cfg.allowedTargetPortalId && portalId !== cfg.allowedTargetPortalId) {\n  throw new Error(`Target Portal Guard Failed: Connected target portalId (${portalId}) does not match TARGET_SANDBOX_PORTAL_ID (${cfg.allowedTargetPortalId}).`);\n}\n\nif (cfg.requireSandboxAccountType && !sandboxTypes.includes(accountType)) {\n  throw new Error(`Target Portal Guard Failed: Target portal accountType is \"${accountType}\". Expected one of ${sandboxTypes.join(', ')}. Aborting to protect production data.`);\n}\n\nreturn [{\n  json: {\n    ...cfg,\n    verifiedTargetPortal: {\n      portalId,\n      accountType,\n      timeZone: targetPortal.timeZone || 'UTC',\n      currency: targetPortal.companyCurrency || 'USD'\n    }\n  }\n}];"
+      },
+      "id": "node-portal-guard-check",
+      "name": "Enforce Target Sandbox Guard",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        940,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/companies/search",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  limit: $json.companyLimit,\n  sorts: [{ propertyName: 'hs_lastmodifieddate', direction: 'DESCENDING' }],\n  filterGroups: [\n    {\n      filters: [\n        { propertyName: 'name', operator: 'HAS_PROPERTY' }\n      ]\n    }\n  ],\n  properties: [\n    'name',\n    'domain',\n    'industry',\n    'numberofemployees',\n    'annualrevenue',\n    'city',\n    'state',\n    'country',\n    'phone',\n    'description',\n    'lifecyclestage'\n  ]\n}) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          },
+          "timeout": 20000
+        }
+      },
+      "id": "node-fetch-source-companies",
+      "name": "Fetch Source Companies (Read-Only)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1180,
+        560
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_SOURCE_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_SOURCE_PRODUCTION_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $('Enforce Target Sandbox Guard').first().json;\nconst response = $input.first().json;\nconst companies = Array.isArray(response.results) ? response.results : [];\n\nconst inputs = companies.map((c) => ({ id: String(c.id) }));\n\nreturn [{\n  json: {\n    cfg,\n    sourceCompanies: companies,\n    associationBatchInputs: inputs\n  }\n}];"
+      },
+      "id": "node-prepare-assoc-lookup",
+      "name": "Prepare Association Lookup Inputs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1420,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v4/associations/companies/contacts/batch/read",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ inputs: $json.associationBatchInputs }) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          },
+          "timeout": 20000
+        }
+      },
+      "id": "node-fetch-company-contact-assocs",
+      "name": "Read Source Company-Contact Associations",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1660,
+        460
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_SOURCE_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_SOURCE_PRODUCTION_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v4/associations/companies/deals/batch/read",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ inputs: $json.associationBatchInputs }) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          },
+          "timeout": 20000
+        }
+      },
+      "id": "node-fetch-company-deal-assocs",
+      "name": "Read Source Company-Deal Associations",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1660,
+        660
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_SOURCE_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_SOURCE_PRODUCTION_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      },
+      "id": "node-merge-assocs",
+      "name": "Merge Association Maps",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        1900,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const base = $('Prepare Association Lookup Inputs').first().json;\nconst cfg = base.cfg;\nconst contactAssocResults = $('Read Source Company-Contact Associations').first().json?.results || [];\nconst dealAssocResults = $('Read Source Company-Deal Associations').first().json?.results || [];\n\nconst selectedContactIds = new Set();\nconst selectedDealIds = new Set();\nconst companyToContactPairs = [];\nconst companyToDealPairs = [];\n\nfor (const row of contactAssocResults) {\n  const fromId = String(row.from?.id || '');\n  const tos = Array.isArray(row.to) ? row.to.slice(0, cfg.maxContactsPerCompany) : [];\n  for (const target of tos) {\n    const toId = String(target.toObjectId || '');\n    if (fromId && toId && selectedContactIds.size < 100) {\n      selectedContactIds.add(toId);\n      companyToContactPairs.push({\n        sourceCompanyId: fromId,\n        sourceContactId: toId,\n        associationTypes: target.associationTypes || []\n      });\n    }\n  }\n}\n\nfor (const row of dealAssocResults) {\n  const fromId = String(row.from?.id || '');\n  const tos = Array.isArray(row.to) ? row.to.slice(0, cfg.maxDealsPerCompany) : [];\n  for (const target of tos) {\n    const toId = String(target.toObjectId || '');\n    if (fromId && toId && selectedDealIds.size < 100) {\n      selectedDealIds.add(toId);\n      companyToDealPairs.push({\n        sourceCompanyId: fromId,\n        sourceDealId: toId,\n        associationTypes: target.associationTypes || []\n      });\n    }\n  }\n}\n\nreturn [{\n  json: {\n    cfg,\n    sourceCompanies: base.sourceCompanies,\n    contactIds: Array.from(selectedContactIds),\n    dealIds: Array.from(selectedDealIds),\n    companyToContactPairs,\n    companyToDealPairs\n  }\n}];"
+      },
+      "id": "node-select-subset-ids",
+      "name": "Select Bounded Subset IDs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2140,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts/batch/read",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  properties: [\n    'email',\n    'firstname',\n    'lastname',\n    'phone',\n    'mobilephone',\n    'jobtitle',\n    'lifecyclestage',\n    'hs_lead_status',\n    'city',\n    'state',\n    'country'\n  ],\n  inputs: ($json.contactIds.length ? $json.contactIds : ['0']).map((id) => ({ id }))\n}) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          },
+          "timeout": 20000
+        }
+      },
+      "id": "node-batch-read-contacts",
+      "name": "Batch Read Source Contacts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2380,
+        460
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_SOURCE_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_SOURCE_PRODUCTION_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/deals/batch/read",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  properties: [\n    'dealname',\n    'amount',\n    'dealstage',\n    'pipeline',\n    'closedate',\n    'dealtype',\n    'description'\n  ],\n  inputs: ($json.dealIds.length ? $json.dealIds : ['0']).map((id) => ({ id }))\n}) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          },
+          "timeout": 20000
+        }
+      },
+      "id": "node-batch-read-deals",
+      "name": "Batch Read Source Deals",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2380,
+        660
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_SOURCE_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_SOURCE_PRODUCTION_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      },
+      "id": "node-merge-objects",
+      "name": "Merge Contact & Deal Payloads",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        2620,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\n\nconst subset = $('Select Bounded Subset IDs').first().json;\nconst cfg = subset.cfg;\nconst rawContacts = $('Batch Read Source Contacts').first().json?.results || [];\nconst rawDeals = $('Batch Read Source Deals').first().json?.results || [];\n\nconst validContactIdSet = new Set(subset.contactIds);\nconst validDealIdSet = new Set(subset.dealIds);\n\nconst sourceContacts = rawContacts.filter((c) => validContactIdSet.has(String(c.id)));\nconst sourceDeals = rawDeals.filter((d) => validDealIdSet.has(String(d.id)));\n\nfunction hmacHex(namespace, value) {\n  return crypto\n    .createHmac('sha256', cfg.hashSalt)\n    .update(`${namespace}:${String(value || '')}`)\n    .digest('hex');\n}\n\nfunction syntheticName(seedHex) {\n  const firstNames = ['Avery', 'Jordan', 'Taylor', 'Morgan', 'Casey', 'Riley', 'Quinn', 'Parker', 'Rowan', 'Sage', 'Hayden', 'Emerson', 'Dakota', 'Reese', 'Finley', 'Cameron'];\n  const lastNames = ['Mercer', 'Vance', 'Sterling', 'Keller', 'Sutton', 'harlow', 'Bennett', 'Holloway', 'Sinclair', 'Fletcher', 'Prescott', 'Bramwell', 'Alden', 'Whitaker', 'Callahan', 'Donovan'];\n  const fIdx = Number.parseInt(seedHex.slice(0, 4), 16) % firstNames.length;\n  const lIdx = Number.parseInt(seedHex.slice(4, 8), 16) % lastNames.length;\n  const last = lastNames[lIdx].charAt(0).toUpperCase() + lastNames[lIdx].slice(1);\n  return { firstName: firstNames[fIdx], lastName: last };\n}\n\nfunction maskPhone(seedHex) {\n  const lineNum = (Number.parseInt(seedHex.slice(0, 4), 16) % 9000 + 1000).toString();\n  return `+1-555-01${lineNum.slice(0, 2)}-${lineNum.slice(2, 4)}`;\n}\n\nfunction jitterAmount(rawAmount, seedHex) {\n  if (rawAmount === null || rawAmount === undefined || rawAmount === '') return '';\n  const parsed = Number.parseFloat(rawAmount);\n  if (!Number.isFinite(parsed)) return '';\n  if (!cfg.jitterFinancials) return String(Math.round(parsed * 100) / 100);\n  const pctOffset = ((Number.parseInt(seedHex.slice(0, 4), 16) % 31) - 15) / 100;\n  const adjusted = Math.max(100, Math.round(parsed * (1 + pctOffset)));\n  return String(adjusted);\n}\n\nconst companySeedKeyMap = {};\nconst sanitizedCompanies = subset.sourceCompanies.map((comp) => {\n  const srcId = String(comp.id);\n  const props = comp.properties || {};\n  const digest = hmacHex('company', srcId);\n  const shortHash = digest.slice(0, 10);\n  const seedKey = `${cfg.recordPrefix}COMP_${shortHash}`;\n  const syntheticDomain = `sbx-${shortHash}.${cfg.syntheticEmailDomain}`;\n  companySeedKeyMap[srcId] = { seedKey, syntheticDomain, shortHash };\n\n  return {\n    sourceId: srcId,\n    seedKey,\n    properties: {\n      name: `${cfg.recordPrefix}Account_${shortHash.toUpperCase()}`,\n      domain: syntheticDomain,\n      industry: props.industry || '',\n      numberofemployees: props.numberofemployees || '',\n      annualrevenue: jitterAmount(props.annualrevenue, digest),\n      city: props.city || 'Austin',\n      state: props.state || 'TX',\n      country: props.country || 'United States',\n      phone: props.phone ? maskPhone(digest) : '',\n      lifecyclestage: props.lifecyclestage || 'lead',\n      description: `Anonymized sandbox clone of source company hash ${shortHash}. All PII stripped.`\n    }\n  };\n});\n\nconst contactSeedKeyMap = {};\nconst sanitizedContacts = sourceContacts.map((cont) => {\n  const srcId = String(cont.id);\n  const props = cont.properties || {};\n  const digest = hmacHex('contact', srcId);\n  const shortHash = digest.slice(0, 12);\n  const person = syntheticName(digest);\n  const syntheticEmail = `${person.firstName.toLowerCase()}.${person.lastName.toLowerCase()}.${shortHash}@${cfg.syntheticEmailDomain}`;\n  contactSeedKeyMap[srcId] = { syntheticEmail, shortHash };\n\n  return {\n    sourceId: srcId,\n    seedKey: syntheticEmail,\n    properties: {\n      email: syntheticEmail,\n      firstname: person.firstName,\n      lastname: `${person.lastName} [SBX]`,\n      phone: props.phone ? maskPhone(digest) : '',\n      mobilephone: props.mobilephone ? maskPhone(digest.slice(4)) : '',\n      jobtitle: props.jobtitle || 'QA Persona',\n      lifecyclestage: props.lifecyclestage || 'lead',\n      hs_lead_status: props.hs_lead_status || 'NEW',\n      city: props.city || '',\n      state: props.state || '',\n      country: props.country || ''\n    }\n  };\n});\n\nconst dealSeedKeyMap = {};\nconst sanitizedDeals = sourceDeals.map((deal) => {\n  const srcId = String(deal.id);\n  const props = deal.properties || {};\n  const digest = hmacHex('deal', srcId);\n  const shortHash = digest.slice(0, 10);\n  const mappedStage = cfg.stageMap[props.dealstage] || props.dealstage || 'appointmentscheduled';\n  const dealName = `${cfg.recordPrefix}Opportunity_${shortHash.toUpperCase()}`;\n  dealSeedKeyMap[srcId] = { dealName, shortHash };\n\n  return {\n    sourceId: srcId,\n    seedKey: dealName,\n    properties: {\n      dealname: dealName,\n      amount: jitterAmount(props.amount, digest),\n      dealstage: mappedStage,\n      pipeline: 'default',\n      closedate: props.closedate || '',\n      dealtype: props.dealtype || 'newbusiness',\n      description: `Anonymized sandbox deal clone (hash ${shortHash}).`\n    }\n  };\n});\n\n// PII Leak Verification Gate: Ensure zero raw emails or non-synthetic domains survive\nconst serializedCheck = JSON.stringify({ sanitizedCompanies, sanitizedContacts, sanitizedDeals });\nconst emailMatches = serializedCheck.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/g) || [];\nconst escapedDomain = cfg.syntheticEmailDomain.replace(/\\./g, '\\\\.');\nconst allowedEmailRegex = new RegExp(`@${escapedDomain}$`, 'i');\nconst leakedEmails = emailMatches.filter((e) => !allowedEmailRegex.test(e));\n\nif (leakedEmails.length > 0) {\n  throw new Error(`PII Leak Guard Triggered: Detected ${leakedEmails.length} non-synthetic email(s) in sanitized payload. Aborting immediately.`);\n}\n\nreturn [{\n  json: {\n    cfg,\n    sanitizedCompanies,\n    sanitizedContacts,\n    sanitizedDeals,\n    companyToContactPairs: subset.companyToContactPairs,\n    companyToDealPairs: subset.companyToDealPairs,\n    piiAudit: {\n      scannedEmailTokens: emailMatches.length,\n      leakedEmailTokens: 0,\n      syntheticDomain: cfg.syntheticEmailDomain\n    }\n  }\n}];"
+      },
+      "id": "node-anonymize-and-verify",
+      "name": "Deterministic PII Anonymizer & Leak Guard",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2860,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-dry-run-check",
+              "leftValue": "={{ $json.cfg.dryRun }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-dry-run-gate",
+      "name": "Dry-Run Gate (Live Write?)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        3100,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const payload = $input.first().json;\nconst cfg = payload.cfg;\n\nreturn [{\n  json: {\n    status: 'DRY_RUN_COMPLETED',\n    mode: 'DRY_RUN',\n    runId: cfg.runId,\n    startedAt: cfg.startedAt,\n    completedAt: new Date().toISOString(),\n    targetPortal: cfg.verifiedTargetPortal,\n    piiAudit: payload.piiAudit,\n    counts: {\n      companiesPrepared: payload.sanitizedCompanies.length,\n      contactsPrepared: payload.sanitizedContacts.length,\n      dealsPrepared: payload.sanitizedDeals.length,\n      companyContactAssocsPrepared: payload.companyToContactPairs.length,\n      companyDealAssocsPrepared: payload.companyToDealPairs.length,\n      mutationsExecuted: 0\n    },\n    samplePreview: {\n      companies: payload.sanitizedCompanies.slice(0, 2),\n      contacts: payload.sanitizedContacts.slice(0, 2),\n      deals: payload.sanitizedDeals.slice(0, 2)\n    }\n  }\n}];"
+      },
+      "id": "node-dry-run-report",
+      "name": "Build Dry-Run Preview Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3360,
+        740
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/companies/batch/upsert",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  inputs: $json.sanitizedCompanies.map((c) => ({\n    idProperty: 'domain',\n    id: c.properties.domain,\n    properties: c.properties\n  }))\n}) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2500
+          },
+          "timeout": 25000
+        }
+      },
+      "id": "node-upsert-sandbox-companies",
+      "name": "Upsert Sandbox Companies",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3360,
+        360
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_TARGET_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_TARGET_SANDBOX_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts/batch/upsert",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  inputs: $('Deterministic PII Anonymizer & Leak Guard').first().json.sanitizedContacts.map((c) => ({\n    idProperty: 'email',\n    id: c.properties.email,\n    properties: c.properties\n  }))\n}) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2500
+          },
+          "timeout": 25000
+        }
+      },
+      "id": "node-upsert-sandbox-contacts",
+      "name": "Upsert Sandbox Contacts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3600,
+        360
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_TARGET_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_TARGET_SANDBOX_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/deals/batch/create",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  inputs: $('Deterministic PII Anonymizer & Leak Guard').first().json.sanitizedDeals.map((d) => ({\n    properties: d.properties\n  }))\n}) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2500
+          },
+          "timeout": 25000
+        }
+      },
+      "id": "node-create-sandbox-deals",
+      "name": "Create Sandbox Deals",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3840,
+        360
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_TARGET_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_TARGET_SANDBOX_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const anon = $('Deterministic PII Anonymizer & Leak Guard').first().json;\nconst upsertedCompanies = $('Upsert Sandbox Companies').first().json?.results || [];\nconst upsertedContacts = $('Upsert Sandbox Contacts').first().json?.results || [];\nconst createdDeals = $('Create Sandbox Deals').first().json?.results || [];\n\nconst domainToTargetCompanyId = {};\nfor (const rec of upsertedCompanies) {\n  const dom = String(rec.properties?.domain || '').toLowerCase();\n  if (dom) domainToTargetCompanyId[dom] = String(rec.id);\n}\n\nconst sourceToTargetCompanyId = {};\nfor (const sc of anon.sanitizedCompanies) {\n  const targetId = domainToTargetCompanyId[String(sc.properties.domain).toLowerCase()];\n  if (targetId) sourceToTargetCompanyId[sc.sourceId] = targetId;\n}\n\nconst emailToTargetContactId = {};\nfor (const rec of upsertedContacts) {\n  const em = String(rec.properties?.email || '').toLowerCase();\n  if (em) emailToTargetContactId[em] = String(rec.id);\n}\n\nconst sourceToTargetContactId = {};\nfor (const sc of anon.sanitizedContacts) {\n  const targetId = emailToTargetContactId[String(sc.properties.email).toLowerCase()];\n  if (targetId) sourceToTargetContactId[sc.sourceId] = targetId;\n}\n\nconst dealNameToTargetDealId = {};\nfor (const rec of createdDeals) {\n  const dn = String(rec.properties?.dealname || '');\n  if (dn) dealNameToTargetDealId[dn] = String(rec.id);\n}\n\nconst sourceToTargetDealId = {};\nfor (const sd of anon.sanitizedDeals) {\n  const targetId = dealNameToTargetDealId[sd.properties.dealname];\n  if (targetId) sourceToTargetDealId[sd.sourceId] = targetId;\n}\n\nconst companyContactAssocInputs = [];\nfor (const pair of anon.companyToContactPairs) {\n  const fromId = sourceToTargetCompanyId[pair.sourceCompanyId];\n  const toId = sourceToTargetContactId[pair.sourceContactId];\n  if (fromId && toId) {\n    companyContactAssocInputs.push({\n      from: { id: fromId },\n      to: { id: toId },\n      types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 280 }]\n    });\n  }\n}\n\nconst companyDealAssocInputs = [];\nfor (const pair of anon.companyToDealPairs) {\n  const fromId = sourceToTargetCompanyId[pair.sourceCompanyId];\n  const toId = sourceToTargetDealId[pair.sourceDealId];\n  if (fromId && toId) {\n    companyDealAssocInputs.push({\n      from: { id: fromId },\n      to: { id: toId },\n      types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 342 }]\n    });\n  }\n}\n\nreturn [{\n  json: {\n    cfg: anon.cfg,\n    piiAudit: anon.piiAudit,\n    companyContactAssocInputs,\n    companyDealAssocInputs,\n    counts: {\n      companiesUpserted: upsertedCompanies.length,\n      contactsUpserted: upsertedContacts.length,\n      dealsCreated: createdDeals.length\n    }\n  }\n}];"
+      },
+      "id": "node-map-target-ids",
+      "name": "Map Source-to-Sandbox IDs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4080,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v4/associations/companies/contacts/batch/create",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ inputs: $json.companyContactAssocInputs }) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2500
+          },
+          "timeout": 25000
+        }
+      },
+      "id": "node-write-company-contact-assocs",
+      "name": "Write Sandbox Company-Contact Associations",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4320,
+        280
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_TARGET_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_TARGET_SANDBOX_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v4/associations/companies/deals/batch/create",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ inputs: $('Map Source-to-Sandbox IDs').first().json.companyDealAssocInputs }) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2500
+          },
+          "timeout": 25000
+        }
+      },
+      "id": "node-write-company-deal-assocs",
+      "name": "Write Sandbox Company-Deal Associations",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4320,
+        460
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_TARGET_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_TARGET_SANDBOX_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      },
+      "id": "node-merge-assoc-writes",
+      "name": "Merge Association Write Results",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        4560,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const mapped = $('Map Source-to-Sandbox IDs').first().json;\nconst ccWrite = $('Write Sandbox Company-Contact Associations').first().json?.results || [];\nconst cdWrite = $('Write Sandbox Company-Deal Associations').first().json?.results || [];\nconst cfg = mapped.cfg;\n\nreturn [{\n  json: {\n    status: 'LIVE_SEED_COMPLETED',\n    mode: 'LIVE',\n    runId: cfg.runId,\n    startedAt: cfg.startedAt,\n    completedAt: new Date().toISOString(),\n    targetPortal: cfg.verifiedTargetPortal,\n    piiAudit: mapped.piiAudit,\n    counts: {\n      companiesUpserted: mapped.counts.companiesUpserted,\n      contactsUpserted: mapped.counts.contactsUpserted,\n      dealsCreated: mapped.counts.dealsCreated,\n      companyContactAssocsCreated: ccWrite.length,\n      companyDealAssocsCreated: cdWrite.length\n    }\n  }\n}];"
+      },
+      "id": "node-build-live-report",
+      "name": "Build Live Seeding Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4800,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-slack-notify",
+              "leftValue": "={{ $('Normalize Run Config').first().json.slackNotify }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-check-slack-notify",
+      "name": "Slack Notification Enabled?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        5060,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "YOUR_SLACK_CHANNEL_NAME",
+          "mode": "name"
+        },
+        "text": "={{ `*HubSpot Sandbox Data Seeder* (${$json.mode})\\n• Run ID: \\`${$json.runId}\\`\\n• Target Portal: \\`${$json.targetPortal.portalId}\\` (${$json.targetPortal.accountType})\\n• PII Audit: ${$json.piiAudit.scannedEmailTokens} synthetic email tokens verified, ${$json.piiAudit.leakedEmailTokens} leaks\\n• Summary: ${JSON.stringify($json.counts)}` }}",
+        "otherOptions": {}
+      },
+      "id": "node-send-slack-summary",
+      "name": "Post Run Summary to Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        5320,
+        460
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "return [$input.first()];"
+      },
+      "id": "node-final-output",
+      "name": "Final Execution Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5560,
+        560
+      ]
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Normalize Run Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Normalize Run Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Run Config": {
+      "main": [
+        [
+          {
+            "node": "Verify Target Sandbox Portal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Target Sandbox Portal": {
+      "main": [
+        [
+          {
+            "node": "Enforce Target Sandbox Guard",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enforce Target Sandbox Guard": {
+      "main": [
+        [
+          {
+            "node": "Fetch Source Companies (Read-Only)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Source Companies (Read-Only)": {
+      "main": [
+        [
+          {
+            "node": "Prepare Association Lookup Inputs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Association Lookup Inputs": {
+      "main": [
+        [
+          {
+            "node": "Read Source Company-Contact Associations",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Read Source Company-Deal Associations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Source Company-Contact Associations": {
+      "main": [
+        [
+          {
+            "node": "Merge Association Maps",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Source Company-Deal Associations": {
+      "main": [
+        [
+          {
+            "node": "Merge Association Maps",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Association Maps": {
+      "main": [
+        [
+          {
+            "node": "Select Bounded Subset IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Select Bounded Subset IDs": {
+      "main": [
+        [
+          {
+            "node": "Batch Read Source Contacts",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Batch Read Source Deals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Batch Read Source Contacts": {
+      "main": [
+        [
+          {
+            "node": "Merge Contact & Deal Payloads",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Batch Read Source Deals": {
+      "main": [
+        [
+          {
+            "node": "Merge Contact & Deal Payloads",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Contact & Deal Payloads": {
+      "main": [
+        [
+          {
+            "node": "Deterministic PII Anonymizer & Leak Guard",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deterministic PII Anonymizer & Leak Guard": {
+      "main": [
+        [
+          {
+            "node": "Dry-Run Gate (Live Write?)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dry-Run Gate (Live Write?)": {
+      "main": [
+        [
+          {
+            "node": "Upsert Sandbox Companies",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Dry-Run Preview Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Sandbox Companies": {
+      "main": [
+        [
+          {
+            "node": "Upsert Sandbox Contacts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Sandbox Contacts": {
+      "main": [
+        [
+          {
+            "node": "Create Sandbox Deals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Sandbox Deals": {
+      "main": [
+        [
+          {
+            "node": "Map Source-to-Sandbox IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Map Source-to-Sandbox IDs": {
+      "main": [
+        [
+          {
+            "node": "Write Sandbox Company-Contact Associations",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Write Sandbox Company-Deal Associations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Sandbox Company-Contact Associations": {
+      "main": [
+        [
+          {
+            "node": "Merge Association Write Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Sandbox Company-Deal Associations": {
+      "main": [
+        [
+          {
+            "node": "Merge Association Write Results",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Association Write Results": {
+      "main": [
+        [
+          {
+            "node": "Build Live Seeding Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Live Seeding Report": {
+      "main": [
+        [
+          {
+            "node": "Slack Notification Enabled?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Dry-Run Preview Report": {
+      "main": [
+        [
+          {
+            "node": "Slack Notification Enabled?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack Notification Enabled?": {
+      "main": [
+        [
+          {
+            "node": "Post Run Summary to Slack",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Final Execution Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post Run Summary to Slack": {
+      "main": [
+        [
+          {
+            "node": "Final Execution Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "active": false,
+  "versionId": "1.0.0",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
